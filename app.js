@@ -93,6 +93,7 @@
   const tf = (e) => `<span class="tf" aria-hidden="true">${e}</span>`;
   const WD = ['일', '월', '화', '수', '목', '금', '토'];
   function parseDate(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
+  const toISO = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   function fmtDate(s, withWeekday = true) {
     const d = parseDate(s);
     return `${d.getMonth() + 1}월 ${d.getDate()}일` + (withWeekday ? ` (${WD[d.getDay()]})` : '');
@@ -183,14 +184,162 @@
       return `<div class="step ${cls}"><div class="step__dot">${mark}</div>${esc(STATUS_LABEL[k])}</div>`;
     }).join('')}</div>`;
   }
-  function insightItem(it, showVis) {
+  // ── 인사이트(사실) 계산 — 모든 횟수·수치는 data.js 수업 기록에서 바로 셉니다 ──
+  const MENTION_WINDOW = 6; // "자주 언급된 내용"은 최근 정리된 수업 6회 안에서 셉니다
+  const ATTEND_DAYS = 28;
+  const summarizedOf = (memberId) => sessionsOf(memberId).filter((s) => s.summary);
+  function exercisesOf(s) {
+    if (s.trainerInput && s.trainerInput.exercises && s.trainerInput.exercises.length) return s.trainerInput.exercises;
+    return (s.summary && s.summary.exercisesDetected) || [];
+  }
+  const exLabel = (e) => `${fmtWeight(e.weight)} ${e.sets}×${e.reps}`;
+  const unitOf = (u) => (u === '초' ? '' : u);
+  const weeksBetween = (a, b) => Math.max(1, Math.round((parseDate(b) - parseDate(a)) / (7 * 86400000)));
+
+  function memberFacts(m) {
+    const win = summarizedOf(m.id).slice(-MENTION_WINDOW);
+    const topics = m.topics || {};
+    const mentions = Object.keys(topics).map((key) => {
+      const t = topics[key];
+      const hits = win.map((s) => ({ s, mn: (s.mentions || []).find((x) => x.topic === key) })).filter((h) => h.mn);
+      return { id: 'm:' + key, kind: 'mention', icon: t.icon, title: t.label, caution: !!t.caution, count: hits.length, of: win.length, hits, visibleToMember: false };
+    }).filter((x) => x.count >= 2 || (x.caution && x.count >= 1))
+      .sort((a, b) => b.count - a.count);
+
+    const records = [];
+    const seriesFact = (id, c) => {
+      const s = c.series;
+      if (!s || s.length < 2) return;
+      const a = s[0], b = s[s.length - 1];
+      records.push({ id, icon: '📏', visibleToMember: true,
+        title: `${c.label} ${fmtMetric(a.value, c.unit)} → ${fmtMetric(b.value, c.unit)}${unitOf(c.unit)} (${weeksBetween(a.date, b.date)}주)`,
+        detail: `${fmtShort(a.date)} ~ ${fmtShort(b.date)} · 기록 ${s.length}회` });
+    };
+    seriesFact('r:metric', m.metric);
+    seriesFact('r:lift', m.lift);
+    const ls = m.lift.series;
+    let k = 1;
+    while (k < ls.length && ls[ls.length - 1 - k].value === ls[ls.length - 1].value) k++;
+    if (k >= 3) {
+      records.push({ id: 'r:plateau', icon: '⏸️', visibleToMember: false,
+        title: `${m.lift.label} ${fmtMetric(ls[ls.length - 1].value, m.lift.unit)}${unitOf(m.lift.unit)} · ${k}회 연속 같은 기록`,
+        detail: `${fmtShort(ls[ls.length - k].date)} ~ ${fmtShort(ls[ls.length - 1].date)}` });
+    }
+    const from = new Date(parseDate(D.meta.today) - (ATTEND_DAYS - 1) * 86400000);
+    const inWin = (d) => parseDate(d) >= from && d <= D.meta.today;
+    const came = sessionsOf(m.id).filter((s) => inWin(s.date)).length;
+    const missed = (m.noShows || []).filter(inWin);
+    records.push({ id: 'r:attendance', icon: '📅', visibleToMember: true,
+      title: `최근 4주 출석 ${came}/${came + missed.length}회`,
+      detail: `${fmtShort(toISO(from))} ~ ${fmtShort(D.meta.today)} · ${missed.length ? '빠진 날 ' + missed.map(fmtShort).join(', ') : '빠진 수업 없음'}` });
+    return { mentions, records, windowSize: win.length };
+  }
+
+  function sessionFacts(s) {
+    const m = memberById(s.memberId);
+    const topics = m.topics || {};
+    const upto = summarizedOf(m.id).filter((x) => (x.date + x.time) <= (s.date + s.time));
+    const mentions = (s.mentions || []).map((mn) => {
+      const t = topics[mn.topic] || { label: mn.topic, icon: '💬' };
+      const prior = upto.filter((x) => (x.mentions || []).some((y) => y.topic === mn.topic));
+      return { id: 'm:' + mn.topic, kind: 'mention', icon: t.icon, title: t.label, caution: !!t.caution, quote: mn.quote,
+        nth: prior.length, first: prior.length ? prior[0].date : s.date, visibleToMember: false };
+    });
+    const changes = [];
+    const earlier = sessionsOf(m.id).filter((x) => (x.date + x.time) < (s.date + s.time)).reverse();
+    exercisesOf(s).forEach((e) => {
+      const prevS = earlier.find((x) => exercisesOf(x).some((y) => y.name === e.name));
+      if (!prevS) {
+        changes.push({ id: 'ex:' + e.name, icon: '🆕', title: `${e.name} 처음 기록 · ${exLabel(e)}`, detail: '이전 수업에 같은 종목 기록이 없습니다', visibleToMember: true });
+        return;
+      }
+      const p = exercisesOf(prevS).find((y) => y.name === e.name);
+      let icon, title;
+      if (Number(p.weight) !== Number(e.weight)) {
+        icon = Number(e.weight) > Number(p.weight) ? '📈' : '📉';
+        title = `${e.name} ${fmtWeight(p.weight)} → ${fmtWeight(e.weight)}`;
+      } else if (Number(p.sets) !== Number(e.sets) || Number(p.reps) !== Number(e.reps)) {
+        icon = '🔄'; title = `${e.name} ${fmtWeight(e.weight)} · ${p.sets}×${p.reps} → ${e.sets}×${e.reps}`;
+      } else {
+        icon = '⏸️'; title = `${e.name} ${exLabel(e)} 그대로`;
+      }
+      changes.push({ id: 'ex:' + e.name, icon, title, detail: `지난 기록 ${fmtShort(prevS.date)} · ${exLabel(p)}`, visibleToMember: true });
+    });
+    const ser = m.metric.series;
+    const mi = ser.findIndex((p) => p.date === s.date);
+    if (mi > 0) {
+      changes.push({ id: 'metric', icon: '📏', visibleToMember: true,
+        title: `${m.metric.label} ${fmtMetric(ser[mi - 1].value, m.metric.unit)} → ${fmtMetric(ser[mi].value, m.metric.unit)}${unitOf(m.metric.unit)}`,
+        detail: `지난 측정 ${fmtShort(ser[mi - 1].date)} 대비` });
+    }
+    if (s.trainerInput) {
+      const prevT = earlier.find((x) => x.trainerInput);
+      if (prevT) {
+        const a = prevT.trainerInput.condition, b = s.trainerInput.condition;
+        changes.push({ id: 'cond', icon: '🙂', visibleToMember: false,
+          title: a === b ? `컨디션 점수 ${b}점 그대로` : `컨디션 점수 ${a} → ${b}점`,
+          detail: `트레이너 입력 · 지난 수업 ${fmtShort(prevT.date)} 대비` });
+      }
+    }
+    return { mentions, changes };
+  }
+
+  // ── 인사이트 화면 조각 ─────────────────────────────────
+  let factSeq = 0;
+  function indexFacts(list) { list.forEach((f) => { f.domId = 'fact' + (++factSeq); }); return list; }
+  function factRow(f, showVis) {
+    return `<div class="fact" id="${esc(f.domId)}">
+      <div class="fact__icon">${tf(f.icon)}</div>
+      <div class="fact__body"><div class="fact__title">${esc(f.title)}</div>
+        <div class="fact__detail">${esc(f.detail)}</div>
+        ${showVis ? `<div class="insight__meta">${visChip(f.visibleToMember)}</div>` : ''}</div></div>`;
+  }
+  function mentionRow(f) {
+    const rep = f.hits[f.hits.length - 1];
+    return `<div class="fact" id="${esc(f.domId)}">
+      <div class="fact__icon">${tf(f.icon)}</div>
+      <div class="fact__body">
+        <div class="fact__title">${esc(f.title)} <span class="fact__count">최근 ${esc(f.of)}회 중 ${esc(f.count)}회</span></div>
+        <div class="fact__quote">${esc(rep.mn.quote)} <span class="muted small">· ${esc(fmtShort(rep.s.date))}</span></div>
+        <details class="evidence"><summary>근거 수업 ${esc(f.count)}회 보기</summary><ul>${f.hits.map((h) => `
+          <li><a href="#/t/s/${esc(h.s.id)}"><span>${esc(fmtDate(h.s.date))} · ${esc(sessionNo(h.s))}회차</span><span class="row__chev">›</span></a><div class="fact__quote">${esc(h.mn.quote)}</div></li>`).join('')}</ul></details>
+        <div class="insight__meta">${f.caution ? '<span class="chip chip--red">주의 언급</span>' : ''}${visChip(false)}</div>
+      </div></div>`;
+  }
+  function sessionMentionRow(f) {
+    return `<div class="fact" id="${esc(f.domId)}">
+      <div class="fact__icon">${tf(f.icon)}</div>
+      <div class="fact__body"><div class="fact__title">${esc(f.title)}</div>
+        <div class="fact__quote">${esc(f.quote)}</div>
+        <div class="fact__detail">${f.nth <= 1 ? '처음 나온 언급' : `${esc(f.nth)}번째 언급 · 첫 언급 ${esc(fmtShort(f.first))}`}</div>
+        <div class="insight__meta">${f.caution ? '<span class="chip chip--red">주의 언급</span>' : ''}${visChip(false)}</div></div></div>`;
+  }
+  function factGroup(title, sub, rowsHtml) {
+    return `<div class="fact-group"><div class="fact-group__head"><span>${esc(title)}</span>${sub ? `<small>${esc(sub)}</small>` : ''}</div>${rowsHtml}</div>`;
+  }
+  function basisLabel(f) {
+    return f.kind === 'mention' && f.of ? `${f.title} · ${f.of}회 중 ${f.count}회` : f.title;
+  }
+  function aiItem(it, facts, showVis) {
     const k = INSIGHT[it.kind] || INSIGHT.pattern;
-    return `<div class="insight">
+    const basis = (it.basis || []).map((id) => facts.find((f) => f.id === id)).filter(Boolean);
+    return `<div class="ai-item" data-basis-want="${esc((it.basis || []).length)}" data-basis-got="${esc(basis.length)}">
       <div class="insight__icon">${tf(k.icon)}</div>
-      <div><div class="insight__text">${esc(it.text)}</div>
+      <div class="fact__body">
+        <div class="insight__text">${esc(it.text)}</div>
+        ${basis.length ? `<div class="ai-basis"><span class="ai-basis__k">근거</span>${basis.map((f) => `<button type="button" class="basis-chip" data-action="goto-fact" data-fact="${esc(f.domId)}">${tf(f.icon)} ${esc(basisLabel(f))}</button>`).join('')}</div>` : ''}
+        ${it.suggestion ? `<div class="ai-suggest">${tf('💡')}<span><b>제안</b> ${esc(it.suggestion)}</span></div>` : ''}
         <div class="insight__meta"><span class="chip ${k.chip}">${esc(k.label)}</span>${showVis ? visChip(it.visibleToMember) : ''}</div>
       </div></div>`;
   }
+  function aiZone(items, facts, opt) {
+    return `<section class="ai-zone section-gap" aria-label="AI 인사이트">
+      <div class="ai-zone__head"><span class="ai-zone__title">${tf('🤖')} AI 인사이트</span><span class="ai-badge">AI 분석 · 참고용</span>${opt.sub ? `<small class="muted">${esc(opt.sub)}</small>` : ''}</div>
+      <p class="ai-zone__note">${esc(opt.note || '위 사실을 바탕으로 AI 가 해석·제안한 내용이에요. 판단은 트레이너가 해 주세요. 의학적 진단이 아닙니다.')}</p>
+      ${items.length ? items.map((it) => aiItem(it, facts, opt.showVis)).join('') : `<p class="muted small" style="margin-top:10px">${esc(opt.empty || '이번에는 AI 분석 내용이 없습니다.')}</p>`}
+    </section>`;
+  }
+
   function notFound(msg, backHref) {
     return `<div class="card empty">${tf('🔍')}<p>${esc(msg)}</p><p style="margin-top:16px"><a class="btn btn--sub btn--sm" href="${esc(backHref)}">돌아가기</a></p></div>`;
   }
@@ -311,8 +460,7 @@
       <h2 class="sec-title section-gap">추이</h2>
       <div class="charts">${chartCard(m.metric)}${chartCard(m.lift)}</div>
 
-      <h2 class="sec-title section-gap">AI 인사이트 <small>최근 6주 녹음 기준</small></h2>
-      <div class="card" style="padding-top:6px;padding-bottom:6px">${m.insights.map((it) => insightItem(it, true)).join('')}</div>
+      ${memberInsightsHtml(m)}
 
       <h2 class="sec-title section-gap">향후 4주 계획</h2>
       <div class="card" style="padding-top:6px;padding-bottom:6px">${m.plan4w.map((w) => `
@@ -326,6 +474,38 @@
             <div class="row__sub">${s.summary ? esc(s.summary.did.items.slice(0, 2).join(', ')) : '녹음 정리 중'}</div></div>
           <div class="row__right">${statusChip(s.status)}</div></a>`).join('')}
       </div>`;
+  }
+
+  function memberInsightsHtml(m) {
+    const f = memberFacts(m);
+    indexFacts(f.mentions); indexFacts(f.records);
+    const all = f.mentions.concat(f.records);
+    return `
+      <h2 class="sec-title section-gap">인사이트 <small>녹음·기록에서 확인된 사실</small></h2>
+      <div class="card fact-card">
+        ${factGroup('자주 언급된 내용', `최근 수업 ${f.windowSize}회 녹음 기준`, f.mentions.length ? f.mentions.map(mentionRow).join('') : '<p class="muted small" style="padding:10px 0">반복해서 나온 언급이 아직 없습니다.</p>')}
+        ${factGroup('기록으로 확인된 사실', '측정·운동·출석 기록', f.records.map((r) => factRow(r, true)).join(''))}
+      </div>
+      ${aiZone(m.aiInsights || [], all, { showVis: true, sub: `최근 ${f.windowSize}회 기준` })}`;
+  }
+
+  function sessionInsightsHtml(s, forMember) {
+    const f = sessionFacts(s);
+    const mentions = forMember ? [] : f.mentions;
+    const changes = forMember ? f.changes.filter((x) => x.visibleToMember) : f.changes;
+    indexFacts(mentions); indexFacts(changes);
+    const all = mentions.concat(changes);
+    const ais = (s.aiInsights || []).filter((it) => !forMember || it.visibleToMember);
+    const factsHtml = `
+      <h2 class="sec-title section-gap">인사이트 <small>${forMember ? '이번 수업 기록' : '이번 수업에서 확인된 사실'}</small></h2>
+      <div class="card fact-card">
+        ${forMember ? '' : factGroup('이번 수업에서 나온 언급', '녹음 기준', mentions.length ? mentions.map(sessionMentionRow).join('') : '<p class="muted small" style="padding:10px 0">따로 뽑을 만한 언급이 없었습니다.</p>')}
+        ${factGroup('지난 수업 대비 변화', '운동·측정 기록', changes.length ? changes.map((r) => factRow(r, !forMember)).join('') : '<p class="muted small" style="padding:10px 0">비교할 기록이 없습니다.</p>')}
+      </div>`;
+    if (forMember) {
+      return factsHtml + (ais.length ? aiZone(ais, all, { showVis: false, note: 'AI 가 수업 기록을 보고 정리한 참고 내용이에요. 궁금한 점은 트레이너에게 물어봐 주세요.' }) : '');
+    }
+    return factsHtml + aiZone(ais, all, { showVis: true, empty: '이번 수업에서는 AI 분석 내용이 없습니다.' });
   }
 
   // ── 화면: 트레이너 — 수업 상세 ────────────────────────
@@ -407,8 +587,7 @@
       <div class="card">${blocks.map(([t, b, q]) => `
         <div class="block"><div class="block__head"><span class="block__title">${esc(t)}</span>${visChip(b.visibleToMember)}</div>${bullets(b.items, q)}</div>`).join('')}
       </div>
-      <h2 class="sec-title section-gap">인사이트</h2>
-      <div class="card" style="padding-top:6px;padding-bottom:6px">${s.insights.length ? s.insights.map((it) => insightItem(it, true)).join('') : '<p class="muted" style="padding:14px 0">이번 수업에서 찾은 특이사항이 없습니다.</p>'}</div>
+      ${sessionInsightsHtml(s, false)}
       <h2 class="sec-title section-gap">다음 수업 계획</h2>
       <div class="card"><div class="block__head"><span class="block__title">제안</span>${visChip(s.nextPlan.visibleToMember)}</div>${bullets(s.nextPlan.items)}</div>
       <div class="section-gap">${editing ? trainerForm(s) : trainerInputView(s)}</div>`;
@@ -427,6 +606,15 @@
       memo: form.querySelector('[name=memo]').value.trim(),
       memberMessage: form.querySelector('[name=memberMessage]').value.trim(),
     };
+  }
+
+  // 회원 홈: 공개 표시된 사실·AI 인사이트만
+  function memberHomeInsights(m) {
+    const f = memberFacts(m);
+    const records = indexFacts(f.records.filter((r) => r.visibleToMember));
+    const ais = (m.aiInsights || []).filter((it) => it.visibleToMember);
+    return `<div class="card fact-card" style="margin-top:12px">${factGroup('기록으로 확인된 사실', '', records.map((r) => factRow(r, false)).join(''))}</div>
+      ${ais.length ? aiZone(ais, records, { showVis: false, note: 'AI 가 기록을 보고 정리한 참고 내용이에요. 궁금한 점은 트레이너에게 물어봐 주세요.' }) : ''}`;
   }
 
   // ── 화면: 회원 홈 ─────────────────────────────────────
@@ -473,6 +661,7 @@
 
       <h2 class="sec-title section-gap">나의 변화</h2>
       <div class="charts">${chartCard(m.metric)}${chartCard(m.lift)}</div>
+      ${memberHomeInsights(m)}
 
       ${pubs.length > 3 ? `<h2 class="sec-title section-gap">전체 수업 기록 <small>${pubs.length}건</small></h2>
       <div class="list">${pubs.slice().reverse().map((s) => `
@@ -493,7 +682,6 @@
     const sm = s.summary;
     const visBlock = (title, b, q) => (b && b.visibleToMember
       ? `<div class="block"><div class="block__head"><span class="block__title">${esc(title)}</span></div>${bullets(b.items, q)}</div>` : '');
-    const visInsights = s.insights.filter((it) => it.visibleToMember);
     const ti = s.trainerInput;
     return `
       <a class="back" href="#/m/${esc(m.id)}">‹ 홈</a>
@@ -505,7 +693,7 @@
       <h2 class="sec-title section-gap">수업 요약</h2>
       <div class="card">${visBlock('오늘 한 일', sm.did)}${visBlock('코칭 포인트', sm.coaching)}${visBlock('숙제', sm.homework)}${visBlock('회원이 한 말', sm.memberSaid, true)}</div>
       ${ti ? `<h2 class="sec-title section-gap">오늘 한 운동</h2><div class="card">${exTable(ti.exercises)}</div>` : ''}
-      ${visInsights.length ? `<h2 class="sec-title section-gap">잘하고 있어요</h2><div class="card" style="padding-top:6px;padding-bottom:6px">${visInsights.map((it) => insightItem(it, false)).join('')}</div>` : ''}
+      ${sessionInsightsHtml(s, true)}
       ${s.nextPlan.visibleToMember ? `<h2 class="sec-title section-gap">다음 수업 계획</h2><div class="card">${bullets(s.nextPlan.items)}</div>` : ''}
       <div class="notice section-gap">${tf('🔒')}<span>트레이너 메모와 일부 분석은 트레이너만 볼 수 있어요. (샘플 안내: 데이터의 <code>visibleToMember: false</code> 항목은 이 화면에 그리지 않습니다)</span></div>`;
   }
@@ -568,6 +756,13 @@
       saveStore();
       toast('회원에게 공개했어요');
       rerender(true);
+    } else if (act === 'goto-fact') {
+      const el = document.getElementById(t.dataset.fact);
+      if (!el) return;
+      const det = el.querySelector('details');
+      if (det) det.open = true;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.remove('is-flash'); void el.offsetWidth; el.classList.add('is-flash');
     } else if (act === 'reset') {
       if (!window.confirm('입력·공개·숙제 체크를 모두 지우고 처음 샘플 상태로 되돌릴까요?')) return;
       try { localStorage.removeItem(STORE_KEY); } catch (err) { /* 무시 */ }
