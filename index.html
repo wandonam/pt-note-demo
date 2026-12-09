@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>PT 노트 — 샘플 프로토타입</title>
+  <meta name="robots" content="noindex" />
+  <!-- 본문 글꼴: Pretendard (SIL OFL) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
+  <!-- 이모지 글꼴: Tossface — 출처 표시 의무는 하단 footer 참고 (https://toss.im/tossface/copyright) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/toss/tossface/dist/tossface.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="brand" href="#/"><span class="tf">📒</span> PT 노트</a>
+      <span class="sample-badge">샘플 데이터</span>
+      <div class="topbar__who" id="who"></div>
+    </div>
+  </header>
+
+  <main id="app" class="page" aria-live="polite"></main>
+
+  <footer class="foot">
+    <div class="foot__inner">
+      <button type="button" class="btn btn--ghost btn--sm" data-action="reset">샘플 초기화</button>
+      <p>이 화면의 인물·수업 기록·수치는 모두 지어낸 샘플입니다. 입력한 내용은 이 브라우저에만 저장됩니다.</p>
+      <p class="credit" lang="en">Emoji: Tossface © Toss Team (Viva Republica, Inc.) · <a href="https://toss.im/tossface/copyright" target="_blank" rel="noopener">License</a></p>
+      <p class="credit">이 페이지에는 토스팀에서 제공한 토스페이스가 적용되어 있습니다.</p>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status"></div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
